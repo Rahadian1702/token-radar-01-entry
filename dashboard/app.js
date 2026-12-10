@@ -63,7 +63,8 @@
       { label: 'Base rate of peers', value: o.intercept },
       { label: 'Years listed', value: o.years_coef * yearsOf(row) },
       { label: 'Size, ln TVL', value: o.size_coef * Math.log(Math.max(1, row.tvl_usd) / 1e8) },
-      { label: '7-day growth', value: o.growth_coef * growthFracOf(row) }
+      { label: '7-day growth', value: o.growth_coef * growthFracOf(row) },
+      { label: 'Category token rate', value: o.catrate_coef * ((o.cat_rates && o.cat_rates[String(row.category)]) || o.cat_base) }
     ];
   }
 
@@ -202,7 +203,7 @@
       card('Total implied value', fmtUsd(total), DATA.rows.length + ' pre-token rows'),
       card('Typical miss, out of sample', 'x' + v.loo_miss.toFixed(2) + ' / x' + v.wf_miss.toFixed(2), 'leave-one-out / walk-forward'),
       card('Range honesty', Math.round(100 * v.range_cover_2575 / v.range_n) + '% / ' + Math.round(100 * v.range_cover_1090 / v.range_n) + '%', 'P25–P75 / P10–P90 held'),
-      card('Token odds, Brier', o.loo_brier.toFixed(3) + ' vs ' + o.base_loo_brier.toFixed(3), 'model vs base rate'),
+      card('Token odds, Brier / AUC', o.loo_brier.toFixed(3) + ' / ' + o.loo_auc.toFixed(3), 'vs base ' + o.base_loo_brier.toFixed(3) + ', leave-one-out'),
       card('Worth farming, this scenario', farmCounts.FARM + ' of ' + DATA.rows.length, 'FARM beats a T-bill and $25/hour')
     );
   }
