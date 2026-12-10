@@ -175,7 +175,12 @@ export interface OddsModel {
   years_coef: number;
   size_coef: number;
   growth_coef: number;
+  catrate_coef: number;
+  cat_rates: Record<string, number>;
+  cat_base: number;
   loo_brier: number;
+  loo_auc: number;
+  wf_auc: number;
   loo_acc: number;
   wf_brier: number;
   wf_acc: number;
@@ -582,15 +587,16 @@ function wfValue(ctx: ModelContext, terms: ValueTerm[]): { miss: number; train: 
 }
 
 /** The odds model's candidate terms, in the order the term table adds them. */
-type OddsTerm = 'age' | 'size' | 'growth' | 'chains' | 'fam' | 'control';
+type OddsTerm = 'age' | 'size' | 'growth' | 'catrate' | 'chains' | 'fam' | 'control';
 
 /** One odds design row: the intercept, then the scalar terms, then the family dummies. */
-function oddsDesign(ctx: ModelContext, rows: SnapshotProtocol[], terms: OddsTerm[]): number[][] {
+function oddsDesign(ctx: ModelContext, rows: SnapshotProtocol[], terms: OddsTerm[], cat?: { rates: Map<string, number>; base: number }): number[][] {
   return rows.map((p) => {
     const r: number[] = [1];
     if (terms.includes('age')) r.push(yearsListed(ctx, p));
     if (terms.includes('size')) r.push(lnTvl(p));
     if (terms.includes('growth')) r.push(growthFrac(ctx, p));
+    if (terms.includes('catrate')) r.push(cat ? (cat.rates.get(String(p.category)) ?? cat.base) : 0);
     if (terms.includes('chains')) r.push(lnChains(p));
     if (terms.includes('fam')) {
       const d = new Array<number>(ctx.famList.length).fill(0);
@@ -607,17 +613,32 @@ function oddsDesign(ctx: ModelContext, rows: SnapshotProtocol[], terms: OddsTerm
 interface OddsFit {
   beta: number[];
   terms: OddsTerm[];
+  cat?: { rates: Map<string, number>; base: number };
+}
+
+/** The category token-rate map from train peers alone: each category's share recording a token, shrunk toward the base rate with k=80 pseudo-peers, so a thin category cannot shout. */
+function catRateMap(rows: SnapshotProtocol[]): { rates: Map<string, number>; base: number } {
+  const base = mean(rows.map((p) => (hasToken(p) ? 1 : 0)));
+  const agg = new Map<string, [number, number]>();
+  for (const p of rows) {
+    const a = agg.get(String(p.category)) ?? [0, 0];
+    a[0] += hasToken(p) ? 1 : 0; a[1]++;
+    agg.set(String(p.category), a);
+  }
+  const rates = new Map([...agg.entries()].map(([c, [t, n]]) => [c, (t + 80 * base) / (n + 80)]));
+  return { rates, base };
 }
 
 /** Fit the odds model by iteratively reweighted least squares; family dummies take the ridge. */
 function fitOdds(ctx: ModelContext, rows: SnapshotProtocol[], terms: OddsTerm[]): OddsFit {
-  const X = oddsDesign(ctx, rows, terms);
+  const cat = terms.includes('catrate') ? catRateMap(rows) : undefined;
+  const X = oddsDesign(ctx, rows, terms, cat);
   const y = rows.map((p) => (hasToken(p) ? 1 : 0));
   const k = X[0]!.length;
   const base = mean(y);
   const beta: number[] = new Array<number>(k).fill(0);
   beta[0] = Math.log((base + 1e-9) / (1 - base + 1e-9));
-  const nScalar = 1 + (['age', 'size', 'growth', 'chains', 'control'] as OddsTerm[]).filter((t) => terms.includes(t)).length;
+  const nScalar = 1 + (['age', 'size', 'growth', 'catrate', 'chains', 'control'] as OddsTerm[]).filter((t) => terms.includes(t)).length;
   const pen = X[0]!.map((_, j) => (j >= nScalar ? ctx.model.family_ridge : 0));
   for (let it = 0; it < ctx.model.odds_logit_iters; it++) {
     const z: number[] = new Array<number>(rows.length).fill(0);
@@ -642,12 +663,12 @@ function fitOdds(ctx: ModelContext, rows: SnapshotProtocol[], terms: OddsTerm[])
     for (let j = 0; j < k; j++) beta[j] = next[j]!;
     if (delta < 1e-8) break;
   }
-  return { beta, terms };
+  return { beta, terms, cat };
 }
 
 /** The fitted token odds for one protocol under an odds fit. */
 function predictOdds(ctx: ModelContext, fit: OddsFit, p: SnapshotProtocol): number {
-  const row = oddsDesign(ctx, [p], fit.terms)[0]!;
+  const row = oddsDesign(ctx, [p], fit.terms, fit.cat)[0]!;
   const eta = row.reduce((s, v, j) => s + v * fit.beta[j]!, 0);
   return 1 / (1 + Math.exp(-Math.min(30, Math.max(-30, eta))));
 }
@@ -663,24 +684,34 @@ function accuracyOf(ctx: ModelContext, fit: OddsFit, rows: SnapshotProtocol[]): 
 }
 
 /** Leave-one-out Brier score and accuracy of an odds term set over the peers. */
-function looOdds(ctx: ModelContext, terms: OddsTerm[]): { brier: number; acc: number } {
+function aucOf(scores: number[], labels: number[]): number {
+  let wins = 0; let pairs = 0;
+  for (let i = 0; i < scores.length; i++) for (let j = 0; j < scores.length; j++) {
+    if (labels[i] === 1 && labels[j] === 0) { pairs++; wins += scores[i]! > scores[j]! ? 1 : scores[i] === scores[j] ? 0.5 : 0; }
+  }
+  return pairs ? wins / pairs : 0;
+}
+
+function looOdds(ctx: ModelContext, terms: OddsTerm[]): { brier: number; acc: number; auc: number } {
   let brier = 0;
   let right = 0;
+  const scores: number[] = [];
   for (let i = 0; i < ctx.peers.length; i++) {
     const fit = fitOdds(ctx, ctx.peers.filter((_, j) => j !== i), terms);
     const pr = predictOdds(ctx, fit, ctx.peers[i]!);
+    scores.push(pr);
     brier += (pr - (hasToken(ctx.peers[i]!) ? 1 : 0)) ** 2;
     if ((pr >= 0.5) === hasToken(ctx.peers[i]!)) right++;
   }
-  return { brier: brier / ctx.peers.length, acc: right / ctx.peers.length };
+  return { brier: brier / ctx.peers.length, acc: right / ctx.peers.length, auc: aucOf(scores, ctx.peers.map((p) => (hasToken(p) ? 1 : 0))) };
 }
 
 /** Walk-forward Brier score and accuracy: peers listed before the cut call the ones listed after it. */
-function wfOdds(ctx: ModelContext, terms: OddsTerm[]): { brier: number; acc: number; train: number; test: number } {
+function wfOdds(ctx: ModelContext, terms: OddsTerm[]): { brier: number; acc: number; auc: number; train: number; test: number } {
   const train = ctx.peers.filter((p) => p.listed_at! < ctx.wfCut);
   const test = ctx.peers.filter((p) => p.listed_at! >= ctx.wfCut);
   const fit = fitOdds(ctx, train, terms);
-  return { brier: brierOf(ctx, fit, test), acc: accuracyOf(ctx, fit, test), train: train.length, test: test.length };
+  return { brier: brierOf(ctx, fit, test), acc: accuracyOf(ctx, fit, test), auc: aucOf(test.map((p) => predictOdds(ctx, fit, p)), test.map((p) => (hasToken(p) ? 1 : 0))), train: train.length, test: test.length };
 }
 
 /** The flat value baseline: one multiple for every protocol, the geometric mean of the comps' market-cap-per-TVL. Leave-one-out and walk-forward medians of the same miss the term sets are judged by. */
@@ -842,22 +873,25 @@ function analyzeOdds(ctx: ModelContext): { odds: OddsModel; fit: OddsFit } {
   const sizeWf = wfOdds(ctx, ['age', 'size']);
   const growth = looOdds(ctx, ['age', 'size', 'growth']);
   const growthWf = wfOdds(ctx, ['age', 'size', 'growth']);
-  const chains = looOdds(ctx, ['age', 'size', 'growth', 'chains']);
-  const chainsWf = wfOdds(ctx, ['age', 'size', 'growth', 'chains']);
-  const fam = looOdds(ctx, ['age', 'size', 'growth', 'fam']);
-  const famWf = wfOdds(ctx, ['age', 'size', 'growth', 'fam']);
-  const control = looOdds(ctx, ['age', 'size', 'growth', 'control']);
-  const controlWf = wfOdds(ctx, ['age', 'size', 'growth', 'control']);
+  const catrate = looOdds(ctx, ['age', 'size', 'growth', 'catrate']);
+  const catrateWf = wfOdds(ctx, ['age', 'size', 'growth', 'catrate']);
+  const chains = looOdds(ctx, ['age', 'size', 'growth', 'catrate', 'chains']);
+  const chainsWf = wfOdds(ctx, ['age', 'size', 'growth', 'catrate', 'chains']);
+  const fam = looOdds(ctx, ['age', 'size', 'growth', 'catrate', 'fam']);
+  const famWf = wfOdds(ctx, ['age', 'size', 'growth', 'catrate', 'fam']);
+  const control = looOdds(ctx, ['age', 'size', 'growth', 'catrate', 'control']);
+  const controlWf = wfOdds(ctx, ['age', 'size', 'growth', 'catrate', 'control']);
   const terms: OddsTermRow[] = [
     { term: 'base rate of peers', loo_brier: flat.looBrier, loo_acc: flat.looAcc, wf_brier: flat.wfBrier, wf_acc: flat.wfAcc, status: 'baseline', reason: 'Every peer gets the same probability: the base rate.' },
     { term: '+ age, years listed', loo_brier: age.brier, loo_acc: age.acc, wf_brier: ageWf.brier, wf_acc: ageWf.acc, status: 'kept', reason: 'The longer a peer has run, the more likely it records a token.' },
     { term: '+ size curve, ln TVL', loo_brier: size.brier, loo_acc: size.acc, wf_brier: sizeWf.brier, wf_acc: sizeWf.acc, status: 'kept', reason: 'Bigger peers record tokens more often.' },
     { term: '+ 7-day TVL growth', loo_brier: growth.brier, loo_acc: growth.acc, wf_brier: growthWf.brier, wf_acc: growthWf.acc, status: 'kept', reason: 'Fast growers are usually young protocols that have not had time.' },
+    { term: '+ category token rate, shrunk k=80', loo_brier: catrate.brier, loo_acc: catrate.acc, wf_brier: catrateWf.brier, wf_acc: catrateWf.acc, status: 'kept', reason: 'Some categories launch tokens far more often; the train-only shrunk rate passes both tests.' },
     { term: '+ chain count, ln', loo_brier: chains.brier, loo_acc: chains.acc, wf_brier: chainsWf.brier, wf_acc: chainsWf.acc, status: 'not-kept', reason: 'Gains nothing leave-one-out, loses walk-forward: no signal.' },
     { term: '+ family effect, ridge 16', loo_brier: fam.brier, loo_acc: fam.acc, wf_brier: famWf.brier, wf_acc: famWf.acc, status: 'not-kept', reason: 'Gains a little leave-one-out, loses walk-forward: no signal.' },
     { term: '+ control: growth of another row', loo_brier: control.brier, loo_acc: control.acc, wf_brier: controlWf.brier, wf_acc: controlWf.acc, status: 'control', reason: 'Placebo: must not help, and its moves are noise-scale.' },
   ];
-  const fit = fitOdds(ctx, ctx.peers, ['age', 'size', 'growth']);
+  const fit = fitOdds(ctx, ctx.peers, ['age', 'size', 'growth', 'catrate']);
   const withToken = ctx.peers.filter((p) => hasToken(p)).length;
   const odds: OddsModel = {
     peers: ctx.peers.length,
@@ -867,14 +901,19 @@ function analyzeOdds(ctx: ModelContext): { odds: OddsModel; fit: OddsFit } {
     years_coef: fit.beta[1]!,
     size_coef: fit.beta[2]!,
     growth_coef: fit.beta[3]!,
-    loo_brier: growth.brier,
-    loo_acc: growth.acc,
-    wf_brier: growthWf.brier,
-    wf_acc: growthWf.acc,
+    catrate_coef: fit.beta[4]!,
+    cat_rates: Object.fromEntries(fit.cat!.rates),
+    cat_base: fit.cat!.base,
+    loo_brier: catrate.brier,
+    loo_acc: catrate.acc,
+    loo_auc: catrate.auc,
+    wf_auc: catrateWf.auc,
+    wf_brier: catrateWf.brier,
+    wf_acc: catrateWf.acc,
     base_loo_brier: flat.looBrier,
     base_wf_brier: flat.wfBrier,
-    wf_train: growthWf.train,
-    wf_test: growthWf.test,
+    wf_train: catrateWf.train,
+    wf_test: catrateWf.test,
     terms,
   };
   return { odds, fit };
@@ -1228,7 +1267,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
     model,
-    model_version: value.size2_kept ? 'radar-5' : MODEL_VERSION,
+    model_version: value.size2_kept ? 'radar-6' : MODEL_VERSION,
     watchlist: [...snapshot.watchlist],
     value_model: value,
     odds_model: odds,
@@ -1340,7 +1379,7 @@ export function evidenceJson(board: BoardRow[], radar: RadarData): string {
     total_implied_usd: board.reduce((n, r) => n + r.implied_value_usd, 0),
     ledger: radar.ledger,
     value_model: radar.value_model,
-    odds_model: radar.odds_model,
+    odds_model: { ...radar.odds_model, cat_rates: undefined },
     farm: radar.farm,
     top_rows: board.slice(0, EVIDENCE_ROWS).map((r) => ({
       rank: r.rank,
